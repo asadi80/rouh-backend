@@ -412,22 +412,34 @@ CREATE TABLE users (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- ------------------------------------------------------------
--- Doctors
--- ------------------------------------------------------------
+
+-- ============================================================
+-- DOCTORS
+-- ============================================================
 
 CREATE TABLE doctors (
   id BIGSERIAL PRIMARY KEY,
 
+  -- Login account (created automatically)
   user_id UUID REFERENCES users(id) ON DELETE SET NULL,
 
+  -- Basic information
   name TEXT NOT NULL,
+  english_name TEXT NOT NULL,
+  personal_email TEXT NOT NULL,
   title TEXT NOT NULL,
   initials TEXT NOT NULL,
+
+  -- Clinic email account
+  clinic_email TEXT,
+
+  -- Mailbox provisioning status
+  email_account_status TEXT NOT NULL DEFAULT 'not_created',
 
   -- doctor or specialist
   role VARCHAR(30) NOT NULL DEFAULT 'doctor',
 
+  -- Personal and public profile information
   gender VARCHAR(30),
   image_url TEXT,
   bio TEXT,
@@ -446,23 +458,32 @@ CREATE TABLE doctors (
   languages TEXT[] NOT NULL DEFAULT '{}',
   clinic_affiliation TEXT,
 
-  -- Private license information
+  -- Private medical license information
   medical_license_number TEXT,
 
+  -- Display settings
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
   sort_order INTEGER NOT NULL DEFAULT 0,
 
+  -- Timestamps
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 
+  -- Validation
   CONSTRAINT doctors_gender_check
-    CHECK (
-      gender IS NULL OR gender IN ('male', 'female')
-    ),
+    CHECK (gender IS NULL OR gender IN ('male', 'female')),
 
   CONSTRAINT doctors_role_check
+    CHECK (role IN ('doctor', 'specialist')),
+
+  CONSTRAINT doctors_email_status_check
     CHECK (
-      role IN ('doctor', 'specialist')
+      email_account_status IN (
+        'not_created',
+        'creating',
+        'created',
+        'failed'
+      )
     ),
 
   CONSTRAINT doctors_graduation_year_check
@@ -473,17 +494,28 @@ CREATE TABLE doctors (
 
   CONSTRAINT doctors_experience_check
     CHECK (
-      years_experience IS NULL OR
-      years_experience >= 0
+      years_experience IS NULL OR years_experience >= 0
     )
 );
 
+-- One login account per doctor
 CREATE UNIQUE INDEX doctors_user_id_unique
 ON doctors(user_id)
 WHERE user_id IS NOT NULL;
 
+-- Prevent duplicate clinic email addresses
+CREATE UNIQUE INDEX doctors_clinic_email_unique
+ON doctors(LOWER(clinic_email))
+WHERE clinic_email IS NOT NULL;
+
+-- Active doctors ordering
 CREATE INDEX doctors_active_sort_idx
 ON doctors(is_active, sort_order, id);
+
+-- Search by English and Arabic name
+CREATE INDEX doctors_name_search_idx
+ON doctors(name, english_name);
+
 
 -- ------------------------------------------------------------
 -- Specialties

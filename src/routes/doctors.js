@@ -1,4 +1,4 @@
-
+//src/routes/doctors.js
 import { Router } from "express";
 import { pool } from "../db.js";
 import { requireAuth, requireRole } from "../middleware/auth.js";
