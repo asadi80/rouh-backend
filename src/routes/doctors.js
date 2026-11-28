@@ -6,22 +6,19 @@ import multer from "multer";
 import path from "node:path";
 import fs from "node:fs";
 import crypto from "node:crypto";
+import { provisionDoctorMailbox } from "../services/doctorEmailService.js";
 
 const router = Router();
 
 // Upload directory on the Libyan Spider server.
 // Run the backend with its project directory as the working directory.
 const uploadDir = path.resolve(
-  process.env.UPLOAD_DIR || "public/uploads/doctors"
+  process.env.UPLOAD_DIR || "public/uploads/doctors",
 );
 
 fs.mkdirSync(uploadDir, { recursive: true });
 
-const allowedMimeTypes = new Set([
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-]);
+const allowedMimeTypes = new Set(["image/jpeg", "image/png", "image/webp"]);
 
 const storage = multer.diskStorage({
   destination: (_req, _file, callback) => {
@@ -43,9 +40,7 @@ const imageUpload = multer({
   limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter: (_req, file, callback) => {
     if (!allowedMimeTypes.has(file.mimetype)) {
-      return callback(
-        new Error("يسمح فقط بصور JPG وPNG وWebP.")
-      );
+      return callback(new Error("يسمح فقط بصور JPG وPNG وWebP."));
     }
 
     callback(null, true);
@@ -73,14 +68,11 @@ const fields = [
   "medical_license_number",
   "is_active",
   "sort_order",
+  "english_name",
+  "personal_email",
 ];
 
-const requiredFields = [
-  "name",
-  "title",
-  "specialty",
-  "initials",
-];
+const requiredFields = ["name", "title", "specialty", "initials"];
 
 function normalizeValue(field, value) {
   if (value === undefined) return undefined;
@@ -94,7 +86,10 @@ function normalizeValue(field, value) {
     }
 
     if (typeof value === "string") {
-      return value.split(",").map((item) => item.trim()).filter(Boolean);
+      return value
+        .split(",")
+        .map((item) => item.trim())
+        .filter(Boolean);
     }
 
     return [];
@@ -219,7 +214,7 @@ function mapSchedule(rows) {
   return rows.map((r) =>
     r.note
       ? r.note
-      : { day: r.day_of_week, time: `${r.start_time} – ${r.end_time}` }
+      : { day: r.day_of_week, time: `${r.start_time} – ${r.end_time}` },
   );
 }
 
@@ -229,7 +224,7 @@ router.get("/", async (_req, res) => {
     const { rows: doctors } = await pool.query(
       `SELECT * FROM doctors
        WHERE is_active = TRUE
-       ORDER BY sort_order ASC, id ASC`
+       ORDER BY sort_order ASC, id ASC`,
     );
 
     const ids = doctors.map((doctor) => doctor.id);
@@ -240,7 +235,7 @@ router.get("/", async (_req, res) => {
         `SELECT * FROM doctor_schedule
          WHERE doctor_id = ANY($1)
          ORDER BY sort_order ASC, id ASC`,
-        [ids]
+        [ids],
       );
 
       scheduleRows = rows;
@@ -271,10 +266,10 @@ router.get("/", async (_req, res) => {
         sort_order: doctor.sort_order,
         schedule: mapSchedule(
           scheduleRows.filter(
-            (row) => String(row.doctor_id) === String(doctor.id)
-          )
+            (row) => String(row.doctor_id) === String(doctor.id),
+          ),
         ),
-      }))
+      })),
     );
   } catch (error) {
     sendError(res, error);
@@ -290,10 +285,11 @@ router.get("/admin", requireAuth, requireRole("admin"), async (_req, res) => {
               image_url, bio, medical_school, degree, graduation_year,
               postgraduate_qualifications, residency_fellowship,
               board_certifications, subspecialty, years_experience,
-              languages, clinic_affiliation, is_active, sort_order,
+              languages, clinic_affiliation, is_active, sort_order,english_name,
+              personal_email,clinic_email,email_account_status,
               created_at, updated_at
        FROM doctors
-       ORDER BY sort_order ASC, id ASC`
+       ORDER BY sort_order ASC, id ASC`,
     );
 
     res.json(rows);
@@ -323,13 +319,23 @@ router.post(
     const image_url = `https://api.rouh.ly/uploads/doctors/${req.file.filename}`;
 
     res.status(201).json({ image_url });
-  }
+  },
 );
 
-// Create doctor.
+// Create doctor and automatically create their Rouh clinic email.
 router.post("/", requireAuth, requireRole("admin"), async (req, res) => {
+  let doctor;
+
   try {
     const data = getDoctorInput(req.body);
+
+    if (!data.personal_email) {
+      return res.status(400).json({
+        error: "البريد الإلكتروني الشخصي للطبيب مطلوب.",
+      });
+    }
+
+    // Save the doctor first so we have a database ID.
     const columns = Object.keys(data);
     const values = columns.map((column) => data[column]);
     const placeholders = columns.map((_, index) => `$${index + 1}`);
@@ -338,13 +344,80 @@ router.post("/", requireAuth, requireRole("admin"), async (req, res) => {
       `INSERT INTO doctors (${columns.join(", ")})
        VALUES (${placeholders.join(", ")})
        RETURNING *`,
-      values
+      values,
     );
 
-    // The medical license number is only returned to authorized admins.
-    res.status(201).json(rows[0]);
+    doctor = rows[0];
+
+    // Mark mailbox creation as in progress.
+    await pool.query(
+      `UPDATE doctors
+       SET email_account_status = 'creating'
+       WHERE id = $1`,
+      [doctor.id],
+    );
+
+    // Create the cPanel mailbox and email the credentials.
+    const result = await provisionDoctorMailbox({
+      doctorId: doctor.id,
+      doctorName: doctor.name,
+      englishName: doctor.english_name,
+      personalEmail: doctor.personal_email,
+    });
+
+    // Save the clinic email.
+    const updated = await pool.query(
+      `UPDATE doctors
+       SET clinic_email = $1,
+           email_account_status = 'created',
+           updated_at = NOW()
+       WHERE id = $2
+       RETURNING *`,
+      [result.clinicEmail, doctor.id],
+    );
+
+    return res.status(201).json({
+      ...updated.rows[0],
+      email_sent: true,
+      message: "تم إنشاء الطبيب والبريد الإلكتروني وإرسال بيانات الدخول.",
+    });
   } catch (error) {
-    sendError(res, error);
+    console.error("Doctor creation / mailbox provisioning failed:", {
+      doctorId: doctor?.id,
+      message: error.message,
+      mailboxCreated: Boolean(error.mailboxCreated),
+    });
+
+    if (doctor?.id) {
+      try {
+        await pool.query(
+          `UPDATE doctors
+           SET clinic_email = $1,
+               email_account_status = $2,
+               updated_at = NOW()
+           WHERE id = $3`,
+          [
+            error.clinicEmail || null,
+            error.mailboxCreated ? "created" : "failed",
+            doctor.id,
+          ],
+        );
+      } catch (dbError) {
+        console.error("Could not update doctor email status:", dbError.message);
+      }
+
+      return res.status(201).json({
+        ...doctor,
+        clinic_email: error.clinicEmail || null,
+        email_account_status: error.mailboxCreated ? "created" : "failed",
+        email_sent: false,
+        warning: error.mailboxCreated
+          ? "تم إنشاء البريد، لكن تعذر إرسال بيانات الدخول. يجب إعادة ضبط كلمة المرور وإعادة إرسالها."
+          : "تم حفظ الطبيب، لكن تعذر إنشاء البريد الإلكتروني. يمكن إعادة المحاولة بعد مراجعة الخطأ.",
+      });
+    }
+
+    return sendError(res, error);
   }
 });
 
@@ -360,7 +433,7 @@ router.put("/:id", requireAuth, requireRole("admin"), async (req, res) => {
 
     const values = columns.map((column) => data[column]);
     const assignments = columns.map(
-      (column, index) => `${column} = $${index + 1}`
+      (column, index) => `${column} = $${index + 1}`,
     );
 
     values.push(req.params.id);
@@ -370,7 +443,7 @@ router.put("/:id", requireAuth, requireRole("admin"), async (req, res) => {
        SET ${assignments.join(", ")}, updated_at = NOW()
        WHERE id = $${values.length}
        RETURNING *`,
-      values
+      values,
     );
 
     if (!rows[0]) {
@@ -385,10 +458,9 @@ router.put("/:id", requireAuth, requireRole("admin"), async (req, res) => {
 
 router.delete("/:id", requireAuth, requireRole("admin"), async (req, res) => {
   try {
-    const { rowCount } = await pool.query(
-      "DELETE FROM doctors WHERE id = $1",
-      [req.params.id]
-    );
+    const { rowCount } = await pool.query("DELETE FROM doctors WHERE id = $1", [
+      req.params.id,
+    ]);
 
     if (!rowCount) {
       return res.status(404).json({ error: "الطبيب غير موجود." });
