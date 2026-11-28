@@ -32,7 +32,7 @@ try {
 
   const info = await transporter.sendMail({
     from: process.env.SMTP_FROM || process.env.SMTP_USER,
-    to: "a8sadi@gmail.com",
+    to: process.env.TEST_EMAIL_TO,
     subject: "Rouhly - Email System Test",
     text: `Hello,
 
