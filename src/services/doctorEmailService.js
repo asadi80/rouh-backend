@@ -6,10 +6,14 @@ import nodemailer from "nodemailer";
 const CPANEL_HOST = process.env.CPANEL_HOST;
 const CPANEL_USERNAME = process.env.CPANEL_USERNAME;
 const CPANEL_API_TOKEN = process.env.CPANEL_API_TOKEN;
+
 const EMAIL_DOMAIN = process.env.CPANEL_EMAIL_DOMAIN || "rouh.ly";
 const EMAIL_QUOTA = Number(process.env.CPANEL_EMAIL_QUOTA || 1024);
 
-// Generate a shorter, secure 14-character password.
+// ============================================================
+// PASSWORD GENERATION
+// ============================================================
+
 function generatePassword() {
   const upper = "ABCDEFGHJKLMNPQRSTUVWXYZ";
   const lower = "abcdefghijkmnopqrstuvwxyz";
@@ -29,7 +33,7 @@ function generatePassword() {
     password.push(all[crypto.randomInt(all.length)]);
   }
 
-  // Shuffle characters securely.
+  // Securely shuffle password characters.
   for (let i = password.length - 1; i > 0; i--) {
     const j = crypto.randomInt(i + 1);
     [password[i], password[j]] = [password[j], password[i]];
@@ -38,8 +42,11 @@ function generatePassword() {
   return password.join("");
 }
 
-// Create email using the doctor's English name only.
-// Example: Ahmed Mohamed -> ahmed.mohamed
+// ============================================================
+// EMAIL NAME GENERATION
+// ============================================================
+
+// Ahmed Mohamed -> dr.ahmed.mohamed
 function makeEmailName(name) {
   const emailName = String(name || "")
     .normalize("NFKD")
@@ -48,7 +55,7 @@ function makeEmailName(name) {
     .replace(/[^a-z0-9]+/g, ".")
     .replace(/^\.+|\.+$/g, "")
     .replace(/\.{2,}/g, ".")
-    .slice(0, 64);
+    .slice(0, 60);
 
   if (!emailName) {
     throw new Error(
@@ -56,11 +63,135 @@ function makeEmailName(name) {
     );
   }
 
-  return emailName;
+  return `dr.${emailName}`;
 }
 
+// ============================================================
+// CPANEL CONFIGURATION
+// ============================================================
+
+function getCpanelBaseUrl() {
+  if (!CPANEL_HOST || !CPANEL_USERNAME || !CPANEL_API_TOKEN) {
+    throw new Error("Missing cPanel email configuration.");
+  }
+
+  const baseUrl = new URL(CPANEL_HOST);
+
+  if (baseUrl.protocol !== "https:") {
+    throw new Error("CPANEL_HOST must use HTTPS.");
+  }
+
+  return baseUrl;
+}
+
+function getCpanelHeaders() {
+  return {
+    Authorization: `cpanel ${CPANEL_USERNAME}:${CPANEL_API_TOKEN}`,
+    Accept: "application/json",
+  };
+}
+
+// ============================================================
+// CHECK IF EMAIL ALREADY EXISTS
+// ============================================================
+
+async function checkCpanelMailboxExists(emailName) {
+  const baseUrl = getCpanelBaseUrl();
+
+  const url = new URL("/execute/Email/list_pops", baseUrl);
+
+  url.searchParams.set("domain", EMAIL_DOMAIN);
+
+  const response = await fetch(url, {
+    method: "GET",
+    headers: getCpanelHeaders(),
+    signal: AbortSignal.timeout(20000),
+  });
+
+  const result = await response.json();
+
+  const status = result?.result?.status ?? result?.status;
+  const errors = result?.result?.errors ?? result?.errors;
+
+  if (!response.ok || Number(status) !== 1) {
+    throw new Error(
+      `Could not check existing cPanel emails: ${JSON.stringify(
+        errors || result
+      )}`
+    );
+  }
+
+  const accounts = result?.result?.data || result?.data || [];
+
+  const expectedEmail = `${emailName}@${EMAIL_DOMAIN}`.toLowerCase();
+
+  const exists = accounts.some((account) => {
+    // cPanel list_pops may return different account field formats.
+    const existingEmail =
+      account.email ||
+      account.email_address ||
+      (
+        account.user
+          ? `${account.user}@${account.domain || EMAIL_DOMAIN}`
+          : ""
+      ) ||
+      (
+        account.login
+          ? `${account.login}@${account.domain || EMAIL_DOMAIN}`
+          : ""
+      );
+
+    return String(existingEmail).toLowerCase() === expectedEmail;
+  });
+
+  return exists;
+}
+
+// ============================================================
+// CREATE CPANEL MAILBOX
+// ============================================================
+
+async function createCpanelMailbox({ emailName, password }) {
+  const baseUrl = getCpanelBaseUrl();
+
+  const url = new URL("/execute/UserManager/create_user", baseUrl);
+
+  url.searchParams.set("username", emailName);
+  url.searchParams.set("domain", EMAIL_DOMAIN);
+  url.searchParams.set("password", password);
+  url.searchParams.set("services.email.enabled", "1");
+  url.searchParams.set("services.email.quota", String(EMAIL_QUOTA));
+
+  const response = await fetch(url, {
+    method: "GET",
+    headers: getCpanelHeaders(),
+    signal: AbortSignal.timeout(20000),
+  });
+
+  const result = await response.json();
+
+  const status = result?.result?.status ?? result?.status;
+  const errors = result?.result?.errors ?? result?.errors;
+
+  if (!response.ok || Number(status) !== 1) {
+    throw new Error(
+      `cPanel mailbox creation failed: ${JSON.stringify(
+        errors || result
+      )}`
+    );
+  }
+}
+
+// ============================================================
+// SMTP TRANSPORTER
+// ============================================================
+
 function getTransporter() {
-  const required = ["SMTP_HOST", "SMTP_USER", "SMTP_PASS"];
+  const required = [
+    "SMTP_HOST",
+    "SMTP_USER",
+    "SMTP_PASS",
+  ];
 
   for (const key of required) {
     if (!process.env[key]) {
@@ -79,45 +210,27 @@ function getTransporter() {
   });
 }
 
-async function createCpanelMailbox({ emailName, password }) {
-  if (!CPANEL_HOST || !CPANEL_USERNAME || !CPANEL_API_TOKEN) {
-    throw new Error("Missing cPanel email configuration.");
-  }
+// ============================================================
+// HTML ESCAPING
+// ============================================================
 
-  const baseUrl = new URL(CPANEL_HOST);
+function escapeHtml(value) {
+  return String(value || "").replace(/[&<>"']/g, (character) => {
+    const entities = {
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#039;",
+    };
 
-  if (baseUrl.protocol !== "https:") {
-    throw new Error("CPANEL_HOST must use HTTPS.");
-  }
-
-  const url = new URL("/execute/UserManager/create_user", baseUrl);
-
-  url.searchParams.set("username", emailName);
-  url.searchParams.set("domain", EMAIL_DOMAIN);
-  url.searchParams.set("password", password);
-  url.searchParams.set("services.email.enabled", "1");
-  url.searchParams.set("services.email.quota", String(EMAIL_QUOTA));
-
-  const response = await fetch(url, {
-    method: "GET",
-    headers: {
-      Authorization: `cpanel ${CPANEL_USERNAME}:${CPANEL_API_TOKEN}`,
-      Accept: "application/json",
-    },
-    signal: AbortSignal.timeout(20000),
+    return entities[character];
   });
-
-  const result = await response.json();
-
-  const status = result?.result?.status ?? result?.status;
-  const errors = result?.result?.errors ?? result?.errors;
-
-  if (!response.ok || Number(status) !== 1) {
-    throw new Error(
-      `cPanel mailbox creation failed: ${JSON.stringify(errors || result)}`
-    );
-  }
 }
+
+// ============================================================
+// SEND DOCTOR CREDENTIALS IN ARABIC
+// ============================================================
 
 async function sendDoctorCredentials({
   personalEmail,
@@ -128,6 +241,10 @@ async function sendDoctorCredentials({
   const transporter = getTransporter();
 
   const subject = "بيانات البريد الإلكتروني الخاص بك - مصحة روح";
+
+  const safeDoctorName = escapeHtml(doctorName);
+  const safeClinicEmail = escapeHtml(clinicEmail);
+  const safePassword = escapeHtml(password);
 
   const text = `مرحباً د. ${doctorName}،
 
@@ -154,9 +271,13 @@ https://rouh.ly:2096
       color: #333;
       max-width: 600px;
       margin: auto;
+      padding: 20px;
       text-align: right;
     ">
-      <h2 style="color: #27665d;">مرحباً د. ${escapeHtml(doctorName)}،</h2>
+
+      <h2 style="color: #27665d;">
+        مرحباً د. ${safeDoctorName}،
+      </h2>
 
       <p>
         يسعدنا إبلاغك بأنه تم إنشاء بريدك الإلكتروني الرسمي
@@ -171,9 +292,10 @@ https://rouh.ly:2096
         border-radius: 10px;
         border: 1px solid #e0e8e5;
       ">
+
         <p>
           <strong>البريد الإلكتروني:</strong><br>
-          <span dir="ltr">${escapeHtml(clinicEmail)}</span>
+          <span dir="ltr">${safeClinicEmail}</span>
         </p>
 
         <p>
@@ -182,9 +304,23 @@ https://rouh.ly:2096
             font-size: 18px;
             font-weight: bold;
             letter-spacing: 1px;
-          ">${escapeHtml(password)}</span>
+          ">${safePassword}</span>
         </p>
+
       </div>
+
+      <p>
+        يمكنك تسجيل الدخول إلى بريدك الإلكتروني من خلال الرابط التالي:
+      </p>
+
+      <p>
+        <a
+          href="https://rouh.ly:2096"
+          style="color: #27665d; font-weight: bold;"
+        >
+          تسجيل الدخول إلى البريد الإلكتروني
+        </a>
+      </p>
 
       <p>
         يرجى الاحتفاظ ببيانات الدخول بسرية وعدم مشاركتها مع أي شخص.
@@ -195,6 +331,7 @@ https://rouh.ly:2096
         مع أطيب التحيات،<br>
         <strong>إدارة مصحة روح</strong>
       </p>
+
     </div>
   `;
 
@@ -207,19 +344,9 @@ https://rouh.ly:2096
   });
 }
 
-function escapeHtml(value) {
-  return String(value || "").replace(/[&<>"']/g, (character) => {
-    const entities = {
-      "&": "&amp;",
-      "<": "&lt;",
-      ">": "&gt;",
-      '"': "&quot;",
-      "'": "&#039;",
-    };
-
-    return entities[character];
-  });
-}
+// ============================================================
+// MAIN FUNCTION
+// ============================================================
 
 export async function provisionDoctorMailbox({
   doctorId,
@@ -231,19 +358,35 @@ export async function provisionDoctorMailbox({
     throw new Error("A valid doctor's personal email address is required.");
   }
 
-  // No doctor ID or numbers are added to the email address.
+  // Generate email.
+  // Example: dr.ahmed.mohamed@rouh.ly
   const emailName = makeEmailName(englishName || doctorName);
   const clinicEmail = `${emailName}@${EMAIL_DOMAIN}`;
 
+  // Check whether the email already exists.
+  const alreadyExists = await checkCpanelMailboxExists(emailName);
+
+  if (alreadyExists) {
+    const error = new Error(
+      `The clinic email ${clinicEmail} already exists in cPanel.`
+    );
+
+    error.mailboxAlreadyExists = true;
+    error.clinicEmail = clinicEmail;
+
+    throw error;
+  }
+
+  // Generate a new password.
   const password = generatePassword();
 
-  // First create the mailbox.
+  // Create mailbox.
   await createCpanelMailbox({
     emailName,
     password,
   });
 
-  // Then send the credentials to the doctor's personal email.
+  // Send login credentials to personal email.
   try {
     await sendDoctorCredentials({
       personalEmail,
@@ -252,9 +395,11 @@ export async function provisionDoctorMailbox({
       password,
     });
   } catch (error) {
-    // The mailbox already exists. Do not attempt to create it again.
+    // Mailbox exists, but email delivery failed.
+    // Do not attempt to create the same mailbox again.
     error.mailboxCreated = true;
     error.clinicEmail = clinicEmail;
+
     throw error;
   }
 
